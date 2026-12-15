@@ -61,6 +61,14 @@ pub async fn request_vulkan_device(adapter: &wgpu::Adapter) -> Option<(wgpu::Dev
 pub async fn try_request_vulkan_device(
     adapter: &wgpu::Adapter,
 ) -> Result<Option<(wgpu::Device, wgpu::Queue)>, crate::WgpuInitError> {
+    try_request_vulkan_device_with_priority(adapter, false).await
+}
+
+/// Request native Vulkan with an optional low global-priority queue.
+pub async fn try_request_vulkan_device_with_priority(
+    adapter: &wgpu::Adapter,
+    low_priority: bool,
+) -> Result<Option<(wgpu::Device, wgpu::Queue)>, crate::WgpuInitError> {
     let limits = adapter.limits();
     let features = adapter
         .features()
@@ -71,7 +79,7 @@ pub async fn try_request_vulkan_device(
                 message: "requesting a native Vulkan device requires a Vulkan adapter".into(),
             }
         })?;
-        request_device(adapter, &hal_adapter, features, limits)
+        request_device(adapter, &hal_adapter, features, limits, low_priority)
     }
 }
 
@@ -96,6 +104,7 @@ fn request_device(
     adapter: &vulkan::Adapter,
     features: Features,
     mut limits: Limits,
+    low_priority: bool,
 ) -> Result<Option<(wgpu::Device, wgpu::Queue)>, crate::WgpuInitError> {
     let ash = adapter.shared_instance();
 
@@ -135,9 +144,96 @@ fn request_device(
     };
 
     let family_index = 0; //TODO
-    let family_info = DeviceQueueCreateInfo::default()
+
+    if low_priority {
+        let caps = adapter.physical_device_capabilities();
+        let core = ash.instance_api_version() >= tracel_ash::vk::API_VERSION_1_4
+            && caps.properties().api_version >= tracel_ash::vk::API_VERSION_1_4;
+        let khr = caps.supports_extension(tracel_ash::vk::KHR_GLOBAL_PRIORITY_NAME);
+        let ext = caps.supports_extension(tracel_ash::vk::EXT_GLOBAL_PRIORITY_NAME)
+            && caps.supports_extension(tracel_ash::vk::EXT_GLOBAL_PRIORITY_QUERY_NAME);
+
+        if ash.instance_api_version() < API_VERSION_1_1 || (!core && !khr && !ext) {
+            return Err(crate::WgpuInitError::InvalidConfiguration {
+                message: "Vulkan global queue priority query is unavailable".into(),
+            });
+        }
+
+        let mut feature = ash::vk::PhysicalDeviceGlobalPriorityQueryFeaturesKHR::default();
+        let mut feature_query = ash::vk::PhysicalDeviceFeatures2::default().push_next(&mut feature);
+
+        unsafe {
+            ash.raw_instance()
+                .get_physical_device_features2(adapter.raw_physical_device(), &mut feature_query);
+        }
+
+        if feature.global_priority_query != ash::vk::TRUE {
+            return Err(crate::WgpuInitError::InvalidConfiguration {
+                message: "Vulkan global queue priority query feature is unavailable".into(),
+            });
+        }
+
+        let count = unsafe {
+            ash.raw_instance()
+                .get_physical_device_queue_family_properties2_len(adapter.raw_physical_device())
+        };
+
+        if count == 0 {
+            return Err(crate::WgpuInitError::InvalidConfiguration {
+                message: "Vulkan has no queue families".into(),
+            });
+        }
+
+        let mut priorities = ash::vk::QueueFamilyGlobalPriorityPropertiesKHR::default();
+        let mut families = vec![ash::vk::QueueFamilyProperties2::default(); count];
+        families[family_index as usize] =
+            families[family_index as usize].push_next(&mut priorities);
+
+        unsafe {
+            ash.raw_instance()
+                .get_physical_device_queue_family_properties2(
+                    adapter.raw_physical_device(),
+                    &mut families,
+                );
+        }
+
+        if !priorities
+            .priorities_as_slice()
+            .contains(&ash::vk::QueueGlobalPriorityKHR::LOW)
+        {
+            return Err(crate::WgpuInitError::InvalidConfiguration {
+                message: "Vulkan queue family does not support low global priority".into(),
+            });
+        }
+
+        let priority_extensions: &[&std::ffi::CStr] = if core {
+            &[]
+        } else if khr {
+            &[tracel_ash::vk::KHR_GLOBAL_PRIORITY_NAME]
+        } else {
+            &[
+                tracel_ash::vk::EXT_GLOBAL_PRIORITY_NAME,
+                tracel_ash::vk::EXT_GLOBAL_PRIORITY_QUERY_NAME,
+            ]
+        };
+
+        for &extension in priority_extensions {
+            if !extended_feat.extensions.contains(&extension) {
+                extended_feat.extensions.push(extension);
+            }
+        }
+    }
+
+    let mut queue_priority = tracel_ash::vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+        .global_priority(tracel_ash::vk::QueueGlobalPriorityKHR::LOW);
+    let mut family_info = DeviceQueueCreateInfo::default()
         .queue_family_index(family_index)
         .queue_priorities(&[1.0]);
+
+    if low_priority {
+        family_info = family_info.push(&mut queue_priority);
+    }
+
     let family_infos = [family_info];
 
     let str_pointers = extended_feat
@@ -155,6 +251,12 @@ fn request_device(
     let mut info = phys_features.add_to_device_create(pre_info.into());
     info = info.enabled_features(&supported_feat);
     info = extended_feat.add_to_device_create(info.into()).into();
+    let mut priority_feature = ash::vk::PhysicalDeviceGlobalPriorityQueryFeaturesKHR::default()
+        .global_priority_query(true);
+
+    if low_priority {
+        info = info.push_next(&mut priority_feature);
+    }
 
     let vk_device = unsafe {
         ash.raw_instance()

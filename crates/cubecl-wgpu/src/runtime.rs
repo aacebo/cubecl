@@ -47,8 +47,8 @@ impl<C> Clone for WgpuRuntime<C> {
 impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let device = WgpuDevice::from_id(device_id);
-        let setup =
-            future::block_on(try_create_setup(&device)).expect("Unable to acquire wgpu device");
+        let setup = future::block_on(try_create_setup(&device, false))
+            .expect("Unable to acquire wgpu device");
         try_create_server(setup, RuntimeOptions::default(), device_id, device.backend)
             .expect("Unable to initialize wgpu runtime")
     }
@@ -338,6 +338,8 @@ pub struct RuntimeOptions {
     pub tasks_max: usize,
     /// Configures the memory management.
     pub memory_config: MemoryConfiguration,
+    /// Request a low global-priority Vulkan queue at device initialization.
+    pub low_priority: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -373,6 +375,7 @@ impl RuntimeOptions {
         let options = Self {
             tasks_max,
             memory_config: MemoryConfiguration::default(),
+            low_priority: false,
         };
         options.validate()?;
         Ok(options)
@@ -596,7 +599,7 @@ pub async fn try_init_setup_async<G: GraphicsApi>(
     }
     let mut selected = device.clone();
     selected.backend = requested_backend;
-    let setup = try_create_setup(&selected).await?;
+    let setup = try_create_setup(&selected, options.low_priority).await?;
     let server = try_create_server::<AutoCompiler>(
         setup.clone(),
         options,
@@ -775,7 +778,10 @@ fn try_create_server<C: WgpuCompiler>(
 }
 
 /// Acquire an adapter and device without blocking the caller's executor.
-async fn try_create_setup(device: &WgpuDevice) -> Result<WgpuSetup, WgpuInitError> {
+async fn try_create_setup(
+    device: &WgpuDevice,
+    low_priority: bool,
+) -> Result<WgpuSetup, WgpuInitError> {
     // Validate overrides before touching the graphics APIs. They choose hardware, not
     // the graphics API or the registration key the caller selected.
     let override_device = match device.kind {
@@ -848,7 +854,7 @@ async fn try_create_setup(device: &WgpuDevice) -> Result<WgpuSetup, WgpuInitErro
         message: "no adapter found on the requested graphics API".into(),
     })?;
     let (instance, adapter) = request_adapter(device, backend).await?;
-    let (device, queue) = backend::try_request_device(&adapter).await?;
+    let (device, queue) = backend::try_request_device_with_priority(&adapter, low_priority).await?;
     Ok(WgpuSetup {
         instance,
         adapter,
@@ -1058,7 +1064,7 @@ mod device_tests {
     #[ignore = "requires a native Vulkan adapter (software adapters are supported)"]
     fn fallible_import_preserves_api_selection_and_unique_ids() {
         let selector = WgpuDevice::default().on(WgpuBackend::Vulkan);
-        let setup = future::block_on(try_create_setup(&selector)).unwrap();
+        let setup = future::block_on(try_create_setup(&selector, false)).unwrap();
 
         assert!(matches!(
             try_init_device_with_api::<crate::Metal>(setup.clone(), RuntimeOptions::default()),
@@ -1066,7 +1072,7 @@ mod device_tests {
         ));
 
         let automatic = try_init_device(setup, RuntimeOptions::default()).unwrap();
-        let setup = future::block_on(try_create_setup(&selector)).unwrap();
+        let setup = future::block_on(try_create_setup(&selector, false)).unwrap();
         let explicit = init_device_with_api::<crate::Vulkan>(setup, RuntimeOptions::default());
         assert_ne!(automatic.to_id(), explicit.to_id());
     }
@@ -1076,7 +1082,7 @@ mod device_tests {
     #[ignore = "requires a native Vulkan adapter (software adapters are supported)"]
     fn compiler_validation_returns_an_initialization_error() {
         let selector = WgpuDevice::default().on(WgpuBackend::Vulkan);
-        let setup = future::block_on(try_create_setup(&selector)).unwrap();
+        let setup = future::block_on(try_create_setup(&selector, false)).unwrap();
 
         // An explicit MSL compiler still rejects Vulkan, through a recoverable error.
         assert!(matches!(

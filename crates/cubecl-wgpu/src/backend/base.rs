@@ -377,25 +377,35 @@ fn refused(object: &str, entrypoint_name: &str, err: wgpu::Error) -> Compilation
     }
 }
 
-/// Request a device, returning device creation failures.
-pub async fn try_request_device(
+/// Request a device with an optional low global-priority Vulkan queue.
+pub async fn try_request_device_with_priority(
     adapter: &Adapter,
+    low_priority: bool,
 ) -> Result<(Device, Queue), crate::WgpuInitError> {
-    if let Some(result) = request_vulkan_device(adapter).await? {
+    if let Some(result) = request_vulkan_device(adapter, low_priority).await? {
         return Ok(result);
     }
+
+    if low_priority {
+        return Err(crate::WgpuInitError::InvalidConfiguration {
+            message: "low-priority Vulkan queue is unavailable".into(),
+        });
+    }
+
     if let Some(result) = request_metal_device(adapter).await? {
         return Ok(result);
     }
+
     wgsl::try_request_device(adapter).await
 }
 
 #[cfg(feature = "spirv")]
 async fn request_vulkan_device(
     adapter: &Adapter,
+    low_priority: bool,
 ) -> Result<Option<(Device, Queue)>, crate::WgpuInitError> {
     if is_vulkan(adapter) {
-        vulkan::try_request_vulkan_device(adapter).await
+        vulkan::try_request_vulkan_device_with_priority(adapter, low_priority).await
     } else {
         Ok(None)
     }
@@ -404,6 +414,7 @@ async fn request_vulkan_device(
 #[cfg(not(feature = "spirv"))]
 async fn request_vulkan_device(
     _adapter: &Adapter,
+    _low_priority: bool,
 ) -> Result<Option<(Device, Queue)>, crate::WgpuInitError> {
     Ok(None)
 }
